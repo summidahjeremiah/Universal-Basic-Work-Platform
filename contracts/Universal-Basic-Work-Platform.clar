@@ -1,0 +1,257 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_TASK_NOT_FOUND (err u101))
+(define-constant ERR_TASK_ALREADY_COMPLETED (err u102))
+(define-constant ERR_TASK_NOT_COMPLETED (err u103))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u104))
+(define-constant ERR_INVALID_AMOUNT (err u105))
+(define-constant ERR_TASK_EXPIRED (err u106))
+(define-constant ERR_ALREADY_VERIFIED (err u107))
+(define-constant ERR_NOT_TASK_CREATOR (err u108))
+
+(define-fungible-token ubi-token)
+
+(define-data-var next-task-id uint u1)
+(define-data-var total-ubi-issued uint u0)
+(define-data-var verification-threshold uint u3)
+
+(define-map tasks
+  uint
+  {
+    creator: principal,
+    worker: (optional principal),
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    reward: uint,
+    created-at: uint,
+    expires-at: uint,
+    completed: bool,
+    verified: bool,
+    verification-count: uint
+  }
+)
+
+(define-map task-verifications
+  { task-id: uint, verifier: principal }
+  bool
+)
+
+(define-map user-stats
+  principal
+  {
+    tasks-completed: uint,
+    tasks-created: uint,
+    total-earned: uint,
+    reputation-score: uint
+  }
+)
+
+(define-map authorized-verifiers principal bool)
+
+(define-private (get-user-stats-or-default (user principal))
+  (default-to
+    { tasks-completed: u0, tasks-created: u0, total-earned: u0, reputation-score: u0 }
+    (map-get? user-stats user)
+  )
+)
+
+(define-private (update-user-stats (user principal) (stats { tasks-completed: uint, tasks-created: uint, total-earned: uint, reputation-score: uint }))
+  (map-set user-stats user stats)
+)
+
+(define-public (initialize-contract)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (try! (ft-mint? ubi-token u1000000 CONTRACT_OWNER))
+    (map-set authorized-verifiers CONTRACT_OWNER true)
+    (ok true)
+  )
+)
+
+(define-public (add-verifier (verifier principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-set authorized-verifiers verifier true)
+    (ok true)
+  )
+)
+
+(define-public (remove-verifier (verifier principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-delete authorized-verifiers verifier)
+    (ok true)
+  )
+)
+
+(define-public (create-task (title (string-ascii 100)) (description (string-ascii 500)) (reward uint) (duration uint))
+  (let
+    (
+      (task-id (var-get next-task-id))
+      (current-block stacks-block-height)
+      (creator-stats (get-user-stats-or-default tx-sender))
+    )
+    (asserts! (> reward u0) ERR_INVALID_AMOUNT)
+    (try! (ft-transfer? ubi-token reward tx-sender (as-contract tx-sender)))
+    (map-set tasks task-id
+      {
+        creator: tx-sender,
+        worker: none,
+        title: title,
+        description: description,
+        reward: reward,
+        created-at: current-block,
+        expires-at: (+ current-block duration),
+        completed: false,
+        verified: false,
+        verification-count: u0
+      }
+    )
+    (update-user-stats tx-sender
+      (merge creator-stats { tasks-created: (+ (get tasks-created creator-stats) u1) })
+    )
+    (var-set next-task-id (+ task-id u1))
+    (ok task-id)
+  )
+)
+
+(define-public (accept-task (task-id uint))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+    )
+    (asserts! (is-none (get worker task)) ERR_TASK_ALREADY_COMPLETED)
+    (asserts! (< stacks-block-height (get expires-at task)) ERR_TASK_EXPIRED)
+    (map-set tasks task-id
+      (merge task { worker: (some tx-sender) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (complete-task (task-id uint))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+      (worker (unwrap! (get worker task) ERR_NOT_AUTHORIZED))
+    )
+    (asserts! (is-eq tx-sender worker) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get completed task)) ERR_TASK_ALREADY_COMPLETED)
+    (asserts! (< stacks-block-height (get expires-at task)) ERR_TASK_EXPIRED)
+    (map-set tasks task-id
+      (merge task { completed: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (verify-task (task-id uint))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+      (verification-key { task-id: task-id, verifier: tx-sender })
+      (current-verifications (get verification-count task))
+      (threshold (var-get verification-threshold))
+    )
+    (asserts! (default-to false (map-get? authorized-verifiers tx-sender)) ERR_NOT_AUTHORIZED)
+    (asserts! (get completed task) ERR_TASK_NOT_COMPLETED)
+    (asserts! (not (get verified task)) ERR_ALREADY_VERIFIED)
+    (asserts! (is-none (map-get? task-verifications verification-key)) ERR_ALREADY_VERIFIED)
+    (map-set task-verifications verification-key true)
+    (let
+      (
+        (new-verification-count (+ current-verifications u1))
+        (should-verify (>= new-verification-count threshold))
+      )
+      (if should-verify
+        (begin
+          (map-set tasks task-id
+            (merge task { verified: true, verification-count: new-verification-count })
+          )
+          (try! (distribute-reward task-id))
+          (ok true)
+        )
+        (begin
+          (map-set tasks task-id
+            (merge task { verification-count: new-verification-count })
+          )
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+(define-private (distribute-reward (task-id uint))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+      (worker (unwrap! (get worker task) ERR_NOT_AUTHORIZED))
+      (reward (get reward task))
+      (worker-stats (get-user-stats-or-default worker))
+    )
+    (try! (as-contract (ft-transfer? ubi-token reward tx-sender worker)))
+    (update-user-stats worker
+      (merge worker-stats 
+        { 
+          tasks-completed: (+ (get tasks-completed worker-stats) u1),
+          total-earned: (+ (get total-earned worker-stats) reward),
+          reputation-score: (+ (get reputation-score worker-stats) u10)
+        }
+      )
+    )
+    (var-set total-ubi-issued (+ (var-get total-ubi-issued) reward))
+    (ok true)
+  )
+)
+
+(define-public (cancel-task (task-id uint))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+      (reward (get reward task))
+    )
+    (asserts! (is-eq tx-sender (get creator task)) ERR_NOT_TASK_CREATOR)
+    (asserts! (not (get completed task)) ERR_TASK_ALREADY_COMPLETED)
+    (try! (as-contract (ft-transfer? ubi-token reward tx-sender (get creator task))))
+    (map-delete tasks task-id)
+    (ok true)
+  )
+)
+
+(define-public (fund-contract (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (try! (ft-mint? ubi-token amount CONTRACT_OWNER))
+    (ok true)
+  )
+)
+
+(define-read-only (get-task (task-id uint))
+  (map-get? tasks task-id)
+)
+
+(define-read-only (get-user-profile (user principal))
+  (get-user-stats-or-default user)
+)
+
+(define-read-only (get-contract-stats)
+  {
+    total-tasks: (- (var-get next-task-id) u1),
+    total-ubi-issued: (var-get total-ubi-issued),
+    verification-threshold: (var-get verification-threshold)
+  }
+)
+
+(define-read-only (get-token-balance (user principal))
+  (ft-get-balance ubi-token user)
+)
+
+(define-read-only (is-verifier (user principal))
+  (default-to false (map-get? authorized-verifiers user))
+)
+
+(define-read-only (has-verified-task (task-id uint) (verifier principal))
+  (default-to false (map-get? task-verifications { task-id: task-id, verifier: verifier }))
+)
