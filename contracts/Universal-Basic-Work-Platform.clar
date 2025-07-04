@@ -8,6 +8,10 @@
 (define-constant ERR_TASK_EXPIRED (err u106))
 (define-constant ERR_ALREADY_VERIFIED (err u107))
 (define-constant ERR_NOT_TASK_CREATOR (err u108))
+(define-constant ERR_TEMPLATE_NOT_FOUND (err u109))
+(define-constant ERR_TEMPLATE_ALREADY_EXISTS (err u110))
+
+(define-data-var next-template-id uint u1)
 
 (define-fungible-token ubi-token)
 
@@ -254,4 +258,81 @@
 
 (define-read-only (has-verified-task (task-id uint) (verifier principal))
   (default-to false (map-get? task-verifications { task-id: task-id, verifier: verifier }))
+)
+
+
+(define-map task-templates
+  uint
+  {
+    creator: principal,
+    name: (string-ascii 50),
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    default-reward: uint,
+    default-duration: uint,
+    created-at: uint,
+    usage-count: uint
+  }
+)
+
+(define-map user-templates
+  { creator: principal, name: (string-ascii 50) }
+  uint
+)
+
+(define-public (create-template (name (string-ascii 50)) (title (string-ascii 100)) (description (string-ascii 500)) (default-reward uint) (default-duration uint))
+  (let
+    (
+      (template-id (var-get next-template-id))
+      (template-key { creator: tx-sender, name: name })
+    )
+    (asserts! (> default-reward u0) ERR_INVALID_AMOUNT)
+    (asserts! (> default-duration u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? user-templates template-key)) ERR_TEMPLATE_ALREADY_EXISTS)
+    (map-set task-templates template-id
+      {
+        creator: tx-sender,
+        name: name,
+        title: title,
+        description: description,
+        default-reward: default-reward,
+        default-duration: default-duration,
+        created-at: stacks-block-height,
+        usage-count: u0
+      }
+    )
+    (map-set user-templates template-key template-id)
+    (var-set next-template-id (+ template-id u1))
+    (ok template-id)
+  )
+)
+
+(define-public (create-task-from-template (template-id uint))
+  (let
+    (
+      (template (unwrap! (map-get? task-templates template-id) ERR_TEMPLATE_NOT_FOUND))
+      (title (get title template))
+      (description (get description template))
+      (reward (get default-reward template))
+      (duration (get default-duration template))
+    )
+    (map-set task-templates template-id
+      (merge template { usage-count: (+ (get usage-count template) u1) })
+    )
+    (create-task title description reward duration)
+  )
+)
+
+(define-read-only (get-template (template-id uint))
+  (map-get? task-templates template-id)
+)
+
+(define-read-only (get-user-template-id (creator principal) (name (string-ascii 50)))
+  (map-get? user-templates { creator: creator, name: name })
+)
+
+(define-read-only (get-template-stats)
+  {
+    total-templates: (- (var-get next-template-id) u1)
+  }
 )
