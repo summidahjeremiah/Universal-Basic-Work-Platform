@@ -11,6 +11,15 @@
 (define-constant ERR_TEMPLATE_NOT_FOUND (err u109))
 (define-constant ERR_TEMPLATE_ALREADY_EXISTS (err u110))
 
+(define-constant ERR_DISPUTE_NOT_FOUND (err u111))
+(define-constant ERR_DISPUTE_ALREADY_EXISTS (err u112))
+(define-constant ERR_DISPUTE_ALREADY_RESOLVED (err u113))
+(define-constant ERR_NOT_DISPUTE_CREATOR (err u114))
+(define-constant ERR_ALREADY_VOTED (err u115))
+
+(define-data-var next-dispute-id uint u1)
+(define-data-var dispute-voting-period uint u144)
+
 (define-data-var next-template-id uint u1)
 
 (define-fungible-token ubi-token)
@@ -335,4 +344,137 @@
   {
     total-templates: (- (var-get next-template-id) u1)
   }
+)
+
+
+(define-map task-disputes
+  uint
+  {
+    task-id: uint,
+    worker: principal,
+    reason: (string-ascii 200),
+    created-at: uint,
+    expires-at: uint,
+    resolved: bool,
+    votes-for: uint,
+    votes-against: uint,
+    outcome: (optional bool)
+  }
+)
+
+(define-map dispute-votes
+  { dispute-id: uint, voter: principal }
+  bool
+)
+
+(define-map task-dispute-lookup
+  uint
+  uint
+)
+
+(define-public (file-dispute (task-id uint) (reason (string-ascii 200)))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+      (worker (unwrap! (get worker task) ERR_NOT_AUTHORIZED))
+      (dispute-id (var-get next-dispute-id))
+      (current-block stacks-block-height)
+      (voting-period (var-get dispute-voting-period))
+    )
+    (asserts! (is-eq tx-sender worker) ERR_NOT_AUTHORIZED)
+    (asserts! (get completed task) ERR_TASK_NOT_COMPLETED)
+    (asserts! (not (get verified task)) ERR_ALREADY_VERIFIED)
+    (asserts! (is-none (map-get? task-dispute-lookup task-id)) ERR_DISPUTE_ALREADY_EXISTS)
+    (map-set task-disputes dispute-id
+      {
+        task-id: task-id,
+        worker: tx-sender,
+        reason: reason,
+        created-at: current-block,
+        expires-at: (+ current-block voting-period),
+        resolved: false,
+        votes-for: u0,
+        votes-against: u0,
+        outcome: none
+      }
+    )
+    (map-set task-dispute-lookup task-id dispute-id)
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (vote-on-dispute (dispute-id uint) (vote-for bool))
+  (let
+    (
+      (dispute (unwrap! (map-get? task-disputes dispute-id) ERR_DISPUTE_NOT_FOUND))
+      (vote-key { dispute-id: dispute-id, voter: tx-sender })
+      (current-block stacks-block-height)
+    )
+    (asserts! (default-to false (map-get? authorized-verifiers tx-sender)) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get resolved dispute)) ERR_DISPUTE_ALREADY_RESOLVED)
+    (asserts! (< current-block (get expires-at dispute)) ERR_TASK_EXPIRED)
+    (asserts! (is-none (map-get? dispute-votes vote-key)) ERR_ALREADY_VOTED)
+    (map-set dispute-votes vote-key true)
+    (if vote-for
+      (map-set task-disputes dispute-id
+        (merge dispute { votes-for: (+ (get votes-for dispute) u1) })
+      )
+      (map-set task-disputes dispute-id
+        (merge dispute { votes-against: (+ (get votes-against dispute) u1) })
+      )
+    )
+    (try! (resolve-dispute-if-ready dispute-id))
+    (ok true)
+  )
+)
+
+(define-private (resolve-dispute-if-ready (dispute-id uint))
+  (let
+    (
+      (dispute (unwrap! (map-get? task-disputes dispute-id) ERR_DISPUTE_NOT_FOUND))
+      (total-votes (+ (get votes-for dispute) (get votes-against dispute)))
+      (votes-for (get votes-for dispute))
+      (votes-against (get votes-against dispute))
+      (current-block stacks-block-height)
+    )
+    (if (or (>= total-votes u5) (>= current-block (get expires-at dispute)))
+      (begin
+        (let
+          (
+            (worker-wins (> votes-for votes-against))
+            (task-id (get task-id dispute))
+          )
+          (map-set task-disputes dispute-id
+            (merge dispute { resolved: true, outcome: (some worker-wins) })
+          )
+          (if worker-wins
+            (as-contract (verify-task task-id))
+            (ok true)
+          )
+        )
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+  (map-get? task-disputes dispute-id)
+)
+
+(define-read-only (get-task-dispute (task-id uint))
+  (let
+    (
+      (dispute-id-opt (map-get? task-dispute-lookup task-id))
+    )
+    (match dispute-id-opt
+      dispute-id (map-get? task-disputes dispute-id)
+      none
+    )
+  )
+)
+
+(define-read-only (has-voted-on-dispute (dispute-id uint) (voter principal))
+  (default-to false (map-get? dispute-votes { dispute-id: dispute-id, voter: voter }))
 )
