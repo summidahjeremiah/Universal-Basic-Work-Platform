@@ -478,3 +478,99 @@
 (define-read-only (has-voted-on-dispute (dispute-id uint) (voter principal))
   (default-to false (map-get? dispute-votes { dispute-id: dispute-id, voter: voter }))
 )
+
+(define-map task-performance
+  uint
+  {
+    completion-time: uint,
+    efficiency-score: uint,
+    complexity-rating: uint,
+    reward-per-block: uint
+  }
+)
+
+(define-map user-performance-analytics
+  principal
+  {
+    avg-efficiency-score: uint,
+    total-completion-time: uint,
+    fastest-completion: uint,
+    preferred-reward-range: uint,
+    completion-streak: uint,
+    analytics-updated-at: uint
+  }
+)
+
+(define-map platform-performance-metrics
+  (string-ascii 20)
+  uint
+)
+
+(define-private (calculate-efficiency-score (completion-time uint) (task-duration uint) (reward uint))
+  (let
+    (
+      (duration-factor (if (> task-duration u0) (/ (* u100 task-duration) (+ task-duration completion-time)) u50))
+      (reward-factor (if (<= (/ reward u10) u50) (/ reward u10) u50))
+      (base-score (+ duration-factor reward-factor))
+    )
+    (if (<= base-score u100) base-score u100)
+  )
+)
+
+(define-private (update-performance-metrics (task-id uint) (worker principal) (completion-time uint) (reward uint) (task-duration uint))
+  (let
+    (
+      (efficiency-score (calculate-efficiency-score completion-time task-duration reward))
+      (complexity-rating (if (<= (+ (/ reward u20) (/ task-duration u10)) u100) (+ (/ reward u20) (/ task-duration u10)) u100))
+      (reward-per-block (if (> completion-time u0) (/ reward completion-time) u0))
+      (current-analytics (default-to 
+        { avg-efficiency-score: u0, total-completion-time: u0, fastest-completion: u999999, preferred-reward-range: u0, completion-streak: u0, analytics-updated-at: u0 }
+        (map-get? user-performance-analytics worker)
+      ))
+      (task-count (get tasks-completed (get-user-stats-or-default worker)))
+      (new-avg-efficiency (if (> task-count u0) (/ (+ (* (get avg-efficiency-score current-analytics) (- task-count u1)) efficiency-score) task-count) efficiency-score))
+      (new-total-time (+ (get total-completion-time current-analytics) completion-time))
+      (new-fastest (if (<= (get fastest-completion current-analytics) completion-time) (get fastest-completion current-analytics) completion-time))
+      (new-streak (if (>= efficiency-score u70) (+ (get completion-streak current-analytics) u1) u0))
+    )
+    (map-set task-performance task-id
+      {
+        completion-time: completion-time,
+        efficiency-score: efficiency-score,
+        complexity-rating: complexity-rating,
+        reward-per-block: reward-per-block
+      }
+    )
+    (map-set user-performance-analytics worker
+      (merge current-analytics
+        {
+          avg-efficiency-score: new-avg-efficiency,
+          total-completion-time: new-total-time,
+          fastest-completion: new-fastest,
+          preferred-reward-range: reward,
+          completion-streak: new-streak,
+          analytics-updated-at: stacks-block-height
+        }
+      )
+    )
+    (map-set platform-performance-metrics "total-tasks-analyzed" 
+      (+ (default-to u0 (map-get? platform-performance-metrics "total-tasks-analyzed")) u1)
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-task-performance (task-id uint))
+  (map-get? task-performance task-id)
+)
+
+(define-read-only (get-user-analytics (user principal))
+  (map-get? user-performance-analytics user)
+)
+
+(define-read-only (get-platform-analytics)
+  {
+    total-analyzed: (default-to u0 (map-get? platform-performance-metrics "total-tasks-analyzed")),
+    avg-platform-efficiency: (default-to u0 (map-get? platform-performance-metrics "avg-efficiency"))
+  }
+)
