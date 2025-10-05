@@ -17,6 +17,11 @@
 (define-constant ERR_NOT_DISPUTE_CREATOR (err u114))
 (define-constant ERR_ALREADY_VOTED (err u115))
 
+(define-constant ERR_BADGE_NOT_FOUND (err u116))
+(define-constant ERR_BADGE_ALREADY_OWNED (err u117))
+
+(define-data-var next-badge-id uint u1)
+
 (define-data-var next-dispute-id uint u1)
 (define-data-var dispute-voting-period uint u144)
 
@@ -573,4 +578,96 @@
     total-analyzed: (default-to u0 (map-get? platform-performance-metrics "total-tasks-analyzed")),
     avg-platform-efficiency: (default-to u0 (map-get? platform-performance-metrics "avg-efficiency"))
   }
+)
+
+(define-map skill-badges
+  uint
+  {
+    category: (string-ascii 30),
+    level: uint,
+    min-tasks: uint,
+    min-reputation: uint,
+    badge-name: (string-ascii 50)
+  }
+)
+
+(define-map user-badges
+  { user: principal, badge-id: uint }
+  { earned-at: uint, tasks-at-earning: uint }
+)
+
+(define-map user-category-stats
+  { user: principal, category: (string-ascii 30) }
+  { tasks-completed: uint, category-reputation: uint }
+)
+
+(define-public (create-skill-badge (category (string-ascii 30)) (level uint) (min-tasks uint) (min-reputation uint) (badge-name (string-ascii 50)))
+  (let
+    (
+      (badge-id (var-get next-badge-id))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-set skill-badges badge-id
+      {
+        category: category,
+        level: level,
+        min-tasks: min-tasks,
+        min-reputation: min-reputation,
+        badge-name: badge-name
+      }
+    )
+    (var-set next-badge-id (+ badge-id u1))
+    (ok badge-id)
+  )
+)
+
+(define-public (award-badge-to-user (user principal) (badge-id uint))
+  (let
+    (
+      (badge (unwrap! (map-get? skill-badges badge-id) ERR_BADGE_NOT_FOUND))
+      (badge-user-stats (get-user-stats-or-default user))
+      (badge-key { user: user, badge-id: badge-id })
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none (map-get? user-badges badge-key)) ERR_BADGE_ALREADY_OWNED)
+    (map-set user-badges badge-key
+      {
+        earned-at: stacks-block-height,
+        tasks-at-earning: (get tasks-completed badge-user-stats)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (record-task-category (task-id uint) (category (string-ascii 30)))
+  (let
+    (
+      (task (unwrap! (map-get? tasks task-id) ERR_TASK_NOT_FOUND))
+      (worker (unwrap! (get worker task) ERR_NOT_AUTHORIZED))
+      (category-key { user: worker, category: category })
+      (current-stats (default-to { tasks-completed: u0, category-reputation: u0 } (map-get? user-category-stats category-key)))
+    )
+    (asserts! (is-eq tx-sender worker) ERR_NOT_AUTHORIZED)
+    (asserts! (get completed task) ERR_TASK_NOT_COMPLETED)
+    (map-set user-category-stats category-key
+      {
+        tasks-completed: (+ (get tasks-completed current-stats) u1),
+        category-reputation: (+ (get category-reputation current-stats) u5)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-badge-details (badge-id uint))
+  (map-get? skill-badges badge-id)
+)
+
+(define-read-only (has-user-badge (user principal) (badge-id uint))
+  (map-get? user-badges { user: user, badge-id: badge-id })
+)
+
+(define-read-only (get-user-category-stats (user principal) (category (string-ascii 30)))
+  (map-get? user-category-stats { user: user, category: category })
 )
