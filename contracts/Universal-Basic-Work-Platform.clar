@@ -20,6 +20,12 @@
 (define-constant ERR_BADGE_NOT_FOUND (err u116))
 (define-constant ERR_BADGE_ALREADY_OWNED (err u117))
 
+(define-constant ERR_REFERRAL_EXISTS (err u118))
+(define-constant ERR_CANNOT_REFER_SELF (err u119))
+(define-constant ERR_NO_REFERRAL_BONUS (err u120))
+
+(define-data-var referral-bonus-percent uint u5)
+
 (define-data-var next-badge-id uint u1)
 
 (define-data-var next-dispute-id uint u1)
@@ -670,4 +676,70 @@
 
 (define-read-only (get-user-category-stats (user principal) (category (string-ascii 30)))
   (map-get? user-category-stats { user: user, category: category })
+)
+
+(define-map worker-referrals
+  principal
+  { referrer: principal, joined-at: uint, bonus-earned: uint }
+)
+
+(define-map referrer-earnings
+  principal
+  { total-referrals: uint, total-bonus: uint, active-referrals: uint }
+)
+
+(define-map referral-bonuses-pending
+  principal
+  uint
+)
+
+(define-public (register-referral (new-worker principal) (referrer principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (not (is-eq new-worker referrer)) ERR_CANNOT_REFER_SELF)
+    (asserts! (is-none (map-get? worker-referrals new-worker)) ERR_REFERRAL_EXISTS)
+    (map-set worker-referrals new-worker
+      { referrer: referrer, joined-at: stacks-block-height, bonus-earned: u0 }
+    )
+    (let
+      ((referrer-stats (default-to 
+         { total-referrals: u0, total-bonus: u0, active-referrals: u0 }
+         (map-get? referrer-earnings referrer))))
+      (map-set referrer-earnings referrer
+        (merge referrer-stats 
+          { total-referrals: (+ (get total-referrals referrer-stats) u1),
+            active-referrals: (+ (get active-referrals referrer-stats) u1) }))
+    )
+    (ok true)
+  )
+)
+
+(define-public (claim-referral-bonus)
+  (let
+    ((pending-bonus (default-to u0 (map-get? referral-bonuses-pending tx-sender))))
+    (asserts! (> pending-bonus u0) ERR_NO_REFERRAL_BONUS)
+    (try! (as-contract (ft-transfer? ubi-token pending-bonus tx-sender tx-sender)))
+    (map-delete referral-bonuses-pending tx-sender)
+    (ok pending-bonus)
+  )
+)
+
+(define-public (set-referral-bonus-percent (new-percent uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set referral-bonus-percent new-percent)
+    (ok true)
+  )
+)
+
+(define-read-only (get-worker-referral-info (worker principal))
+  (map-get? worker-referrals worker)
+)
+
+(define-read-only (get-referrer-stats (referrer principal))
+  (map-get? referrer-earnings referrer)
+)
+
+(define-read-only (get-pending-referral-bonus (referrer principal))
+  (default-to u0 (map-get? referral-bonuses-pending referrer))
 )
